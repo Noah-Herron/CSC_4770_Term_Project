@@ -1,0 +1,66 @@
+# Slurm matrix multiplication benchmark
+
+The full suite measures **50 runs per algorithm, matrix size, and worker count**. It covers 100, 1000, 2500, 5000, 7500, and 10000 square matrices with 4, 8, and 16 workers. A fresh full submission queues **three Slurm jobs**. Each job runs 300 trials sequentially for its worker count, and each trial times all four algorithms on the same node. The three jobs produce **3,600 timings** in total.
+
+| Experiment | Algorithm |
+| --- | --- |
+| Original SUMMA | `summa` |
+| Group SUMMA | `summa2d_auto` |
+| K-stream | `kstream` |
+| Row-chunk baseline | `baseline` |
+
+## Run on the cluster
+
+Put the repository on a filesystem shared by the Slurm login and compute nodes. Keep `hpc_benchmarks/` alongside `code/` so the benchmark can import the shared modules. Run the commands below from `hpc_benchmarks/` with Python 3.11 or newer. Load the Python module your site provides if needed.
+
+Use an Impulse CPU partition available to your account. Run `sinfo -o '%P %a %l %c %m %G'` on the login node to see partition names, limits, and GPU resources. If the default partition is suitable, use the commands below as shown. Otherwise, set `SBATCH_PARTITION` to the CPU partition name before submitting. If your CPU allocation uses a different account, set `SBATCH_ACCOUNT` to that account.
+
+```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+./submit.sh --dry-run
+./submit.sh --smoke
+```
+
+The smoke jobs run the four algorithms once on 100 × 100 matrices for each worker count. Check their Slurm logs or summarize the 12 results after completion.
+
+```bash
+.venv/bin/python benchmark.py summarize results/smoke --mode smoke
+./submit.sh --pilot
+```
+
+The pilot runs one 10000 × 10000 trial per worker count. It checks the configured memory and wall time on your cluster. The baseline sends B once for each two-row chunk, so at size 10000 it sends about **4 TB** of matrix B data over loopback in a single trial. Use the pilot's timings and Slurm accounting to estimate total runtime and adjust the allocation if needed. Smoke and pilot results have their own directories.
+
+```bash
+./submit.sh
+# After the three jobs finish
+.venv/bin/python benchmark.py summarize results/full
+```
+
+`benchmark.slurm` requests 32 GB memory and a 24-hour limit for each CPU-only job. One Slurm task runs a coordinator and separate worker processes on one node. The figure's container counts become worker-process counts, with TCP loopback carrying messages.
+
+| Worker processes | CPU slots for workers | CPU slot for coordinator | Total requested |
+| ---: | ---: | ---: | ---: |
+| 4 | 4 | 1 | 5 |
+| 8 | 8 | 1 | 9 |
+| 16 | 16 | 1 | 17 |
+
+Each worker is pinned to one CPU slot. The coordinator gets a separate slot so its communication and result assembly do not compete with a worker for CPU time. Slurm's `--threads-per-core=1` uses one hardware thread per physical core. The NumPy settings limit BLAS to one software thread per process.
+
+The Slurm runner sets 50 repetitions for every matrix size and worker count. The repository's `code/experiment_handler.py` uses the HTTP service and counts total experiments with `--runs`. This Slurm suite uses the six square sizes above and checks every result against NumPy.
+
+Each job starts one trial at a time as an `srun` step inside its existing allocation. Up to three trials can run at once if all three jobs are active. The 24-hour limit applies to the entire job. Set `SBATCH_TIMELIMIT` at submission if your partition allows a longer job.
+
+Set `BENCHMARK_PYTHON` to use an existing Python environment. Set `BENCHMARK_RESULTS_DIR` for a separate result directory. Logs are under `logs/matmul-<mode>-w<count>/`. A trial saves its result after all four algorithms pass verification. If a job times out or fails, wait for the prior jobs for that mode to stop, then rerun the same submit command. Only worker counts with unfinished trials will get new jobs, and each job skips completed trials.
+
+## Compare the results
+
+- `runs.csv` contains each verified time, seed, position in the execution order, and paired speedup against baseline.
+- `summary.csv` reports count, median, and quartiles for each algorithm, matrix size, and worker count. Its speedup is the median of the trial-level ratios `baseline seconds / algorithm seconds`.
+- `missing.csv` lists unfinished trials. The summarizer exits with status 1 for an incomplete suite unless `--allow-incomplete` is passed.
+
+All four algorithms in one trial use the same seeded FP64 inputs. The seed changes on the next trial, and algorithm order rotates. Timing starts after worker startup and includes partitioning, matrix transfer, computation, result assembly, and completion messages. Input generation and exact element-by-element checks against NumPy take place outside the timing. Each run uses small integer-valued FP64 inputs, so its dot products are exactly representable.
+
+## Algorithm source and transport
+
+The benchmark imports group SUMMA and its peer broadcasts directly from `code/`. It also uses the project's binary NumPy protocol, SUMMA grid and partition helpers, and K-stream tile and work-splitting helpers. The `binary_algorithms.py` file adapts original SUMMA, K-stream, and the baseline to that shared protocol. Original SUMMA keeps its 64-wide panels and coordinator fan-out, K-stream keeps its 64 × 64 tiles and K-share assignments, and the baseline keeps its two-row batches and sends a full copy of B for each job.

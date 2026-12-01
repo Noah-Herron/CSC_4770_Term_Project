@@ -47,6 +47,8 @@ The reference is van de Geijn and Watts, *SUMMA: Scalable Universal Matrix Multi
 
 ## Comparing runs
 
+For the 50-run CPU experiments on Slurm, see [the HPC benchmark guide](hpc_benchmarks/README.md).
+
 Use the same matrix size and worker configuration, and run each algorithm several times. Compare the printed **Server time**: it includes worker collection, input distribution, computation, result collection, and assembly. It excludes the initial HTTP upload, queue waiting, final HTTP response/download, and local verification. The same timing boundaries apply to all algorithms. The result request waits for completion, so there is no two-second client polling interval in the measurement. The separate wait/download figure includes waiting for queued work and receiving the JSON result.
 
 This removes the artificial worker pauses and serial baseline dispatch from the comparison. Baseline still sends all of B with every two-row job, whereas SUMMA broadcasts only the required row and column panels at each step over the same master-worker TCP connections. Those communication and block-size differences are part of the implementations being compared. Results are not a claim about SUMMA speedup in every implementation or at every size.
