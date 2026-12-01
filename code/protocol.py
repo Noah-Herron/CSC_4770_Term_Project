@@ -5,12 +5,15 @@ import struct
 
 import numpy as np
 
-SOCKET_TIMEOUT = 120
+import metrics
+
+SOCKET_TIMEOUT = 1000
 
 
 def send_msg(sock, message):
     payload = json.dumps(message, allow_nan=False).encode("utf-8")
     sock.sendall(struct.pack(">I", len(payload)) + payload)
+    metrics.add("bytes_sent", 4 + len(payload))
 
 
 def recvall(sock, size):
@@ -20,6 +23,7 @@ def recvall(sock, size):
         if not packet:
             raise EOFError("Connection closed before the message was received.")
         data.extend(packet)
+    metrics.add("bytes_received", size)
     return data
 
 
@@ -59,6 +63,7 @@ def send_array(sock, array, **meta):
     send_msg(sock, {"shape": list(array.shape), "dtype": array.dtype.str, **meta})
     if array.size:  # an empty array (a worker that owns no tiles) is just the header
         sock.sendall(memoryview(array).cast("B"))
+        metrics.add("bytes_sent", array.nbytes)
 
 
 def recv_array(sock):
@@ -73,4 +78,5 @@ def recv_array(sock):
         if received == 0:
             raise EOFError("Connection closed in the middle of an array.")
         view = view[received:]
+    metrics.add("bytes_received", array.nbytes)
     return array, header

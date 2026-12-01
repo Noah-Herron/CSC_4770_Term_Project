@@ -1,0 +1,18 @@
+time summa, 100, 16 containers: 199.2 ms
+time summa, 1000, 16 containers: 10.19 s
+time summa, 2500, 16 containers: 35.04 s
+time summa, 5000, 16 containers: 97.17 s
+time summa, 7500, 16 containers: 192.45 s
+time summa, 10000, 16 containers: 370.06 s
+time summa2d_auto, 100, 16 containers: 192.0 ms
+time summa2d_auto, 1000, 16 containers: 1.47 s
+time summa2d_auto, 2500, 16 containers: 3.59 s
+time summa2d_auto, 5000, 16 containers: 8.81 s
+time summa2d_auto, 7500, 16 containers: 22.89 s
+time summa2d_auto, 10000, 16 containers: 45.72 s
+breakdown summa2d_auto, 100, 16 containers (mean s): distribute 0.0169, wait 0.0404, gemm 0.0032, other 0.1315
+breakdown summa2d_auto, 1000, 16 containers (mean s): distribute 0.0705, wait 0.4420, gemm 0.8165, other 0.1403
+breakdown summa2d_auto, 2500, 16 containers (mean s): distribute 0.2981, wait 1.2505, gemm 1.8966, other 0.1499
+breakdown summa2d_auto, 5000, 16 containers (mean s): distribute 1.9319, wait 2.8699, gemm 4.3614, other 0.0259
+breakdown summa2d_auto, 7500, 16 containers (mean s): distribute 8.5698, wait 6.9671, gemm 9.6847, other 0.0060
+breakdown summa2d_auto, 10000, 16 containers (mean s): distribute 14.9762, wait 12.0001, gemm 21.7742, other 0.1880

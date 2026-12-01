@@ -9,6 +9,7 @@ instance to ALGORITHMS. Its combinations show up in experiment_tracking.json aut
   python experiment_handler.py --runs 20                       # fewest-run combinations, any algorithm
   python experiment_handler.py --runs 10 --algorithm summa
   python experiment_handler.py --runs 30 --family broadcast    # all bcast_* algorithms
+  python experiment_handler.py --target 50 --algorithm summa    # every summa combination up to 50 runs
 """
 
 import argparse
@@ -27,8 +28,10 @@ CLIENT_SCRIPT = BASE_DIR / "client.py"
 HOST = "http://localhost:5000"
 
 # values = [100, 1000, 2500, 5000, 7500, 10000]
-MATRIX_VALUES = [1000, 5000, 10000]
-CONTAINER_COUNTS = [2, 4, 8, 16]
+MATRIX_VALUES = [100, 1000, 2500, 5000, 7500, 10000]
+# True: only square runs, (v x v) @ (v x v) for each value. False: every shape that multiplies.
+SQUARE_ONLY = True
+CONTAINER_COUNTS = [8, 16]
 BROADCAST_SIZES = ["1K", "16K", "256K", "4M", "16M"]
 BROADCAST_TRIALS = 10
 BROADCAST_WARMUP = 2
@@ -41,15 +44,21 @@ class MatrixAlgorithm:
 
     family = "matrix"
 
-    def __init__(self, name, matrix_values=MATRIX_VALUES, container_counts=CONTAINER_COUNTS):
+    def __init__(self, name, matrix_values=MATRIX_VALUES, container_counts=CONTAINER_COUNTS,
+                 square_only=None):
         self.name = name
         self.matrix_values = matrix_values
         self.container_counts = container_counts
+        self.square_only = SQUARE_ONLY if square_only is None else square_only
 
     def combinations(self):
-        """Every (x1 x y1) @ (x2 x y2) with y1 == x2, for each container count."""
-        xy = [(x, y) for x in self.matrix_values for y in self.matrix_values]
+        """Square: (v x v) @ (v x v) for each value. Otherwise every (x1 x y1) @ (x2 x y2) with y1 == x2."""
         for n in self.container_counts:
+            if self.square_only:
+                for v in self.matrix_values:
+                    yield {"num_containers": n, "dims": [v, v, v, v]}
+                continue
+            xy = [(x, y) for x in self.matrix_values for y in self.matrix_values]
             for x1, y1 in xy:
                 for x2, y2 in xy:
                     if y1 == x2:
@@ -162,6 +171,7 @@ class BroadcastAlgorithm:
 ALGORITHMS = {algorithm.name: algorithm for algorithm in [
     MatrixAlgorithm("baseline"),
     MatrixAlgorithm("summa"),
+    MatrixAlgorithm("kstream"),
     # The paper's 2D SUMMA (block-cyclic, owner computes); only the broadcast shape differs
     MatrixAlgorithm("summa2d_flat"),       # point-to-point from the owner (the paper's baseline)
     MatrixAlgorithm("summa2d_binomial"),   # binomial-tree collectives (the paper's experiments)
@@ -234,17 +244,28 @@ def active_keys(tracking, names):
     return [key for key in tracking if key in current]
 
 
-def next_experiment(tracking, names, session_runs):
+def next_experiment(tracking, names, session_runs, target=None):
     """Strict rotation between the selected algorithms, then that algorithm's least-run combination.
 
     `--algorithm baseline --algorithm summa --algorithm bcast_auto` runs baseline, summa,
     bcast_auto, baseline, ... however different their grid sizes or past run counts are.
     Within one algorithm, the combination run the fewest times goes next (first one wins ties).
+    With a target, algorithms whose combinations all have `target` runs drop out of the
+    rotation; returns (None, None) once every combination has reached it.
     """
+    if target is not None:
+        names = [n for n in names if min(tracking[k] for k in active_keys(tracking, [n])) < target]
+        if not names:
+            return None, None
     order = {name: index for index, name in enumerate(names)}
     name = min(names, key=lambda n: (session_runs[n], order[n]))
     key = min(active_keys(tracking, [name]), key=tracking.get)
     return key, tracking[key]
+
+
+def runs_to_target(tracking, names, target):
+    """How many runs it takes to bring every selected combination up to `target`."""
+    return sum(max(0, target - tracking[k]) for k in active_keys(tracking, names))
 
 
 def selected_algorithms(args):
@@ -293,6 +314,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--runs", type=int, default=1,
                         help="How many experiments to run back to back (default 1)")
+    parser.add_argument("--target", type=int,
+                        help="Instead of --runs: keep going until every combination of the selected "
+                             "algorithms has this many runs (combinations already there are skipped)")
     parser.add_argument("--algorithm", action="append", choices=list(ALGORITHMS),
                         help="Only run this algorithm; repeat to pick several (default: all)")
     parser.add_argument("--family", action="append",
@@ -318,13 +342,27 @@ def main():
         print_progress(tracking, names)
         return
 
+    total = args.runs
+    if args.target is not None:
+        if args.target < 1:
+            parser.error("--target must be at least 1")
+        total = runs_to_target(tracking, names, args.target)
+        print(f"{total} run(s) needed to bring every combination of {', '.join(names)} "
+              f"up to {args.target}")
+        if total == 0:
+            print("Every combination is already there.")
+            return
+
     session_runs = {name: 0 for name in names}
-    for i in range(args.runs):
-        key, count = next_experiment(tracking, names, session_runs)
+    for i in range(total):
+        key, count = next_experiment(tracking, names, session_runs, args.target)
+        if key is None:
+            break
         name, params = parse_key(key)
         algorithm = ALGORITHMS[name]
-        print(f"\n[{i + 1}/{args.runs}] {name}, {algorithm.describe(params)}  "
-              f"(run #{count + 1} of this combination)")
+        goal = f" of {args.target}" if args.target is not None else ""
+        print(f"\n[{i + 1}/{total}] {name}, {algorithm.describe(params)}  "
+              f"(run #{count + 1}{goal} of this combination)")
 
         if args.dry_run:
             return

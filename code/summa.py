@@ -7,6 +7,8 @@ panel A[i, k] and vertical panel B[k, j], then updates its local block:
 
 import math
 import numpy as np
+
+import metrics
 from protocol import recv_msg, send_msg
 
 BLOCK_SIZE = 64
@@ -86,7 +88,7 @@ def run_summa_worker(connection, job):
         if msg["command"] == "step":
             A_panel = np.asarray(msg["A_panel"], dtype=np.float64)
             B_panel = np.asarray(msg["B_panel"], dtype=np.float64)
-            C += A_panel @ B_panel
+            C += metrics.matmul(A_panel, B_panel)
             send_msg(connection, "OK")
         elif msg["command"] == "finish":
             send_msg(connection, {"C_chunk": C.tolist()})

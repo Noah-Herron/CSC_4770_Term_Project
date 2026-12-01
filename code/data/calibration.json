@@ -1,0 +1,58 @@
+{
+  "alpha": 1.885475000307224e-05,
+  "beta": 1.569776505106046e-10,
+  "bandwidth_bytes_per_second": 6370333590.465129,
+  "samples": [
+    {
+      "size_bytes": 8,
+      "one_way_seconds": 1.885475000307224e-05,
+      "min_seconds": 1.846800000038229e-05,
+      "max_seconds": 5.785500000143884e-05
+    },
+    {
+      "size_bytes": 1024,
+      "one_way_seconds": 3.037249999948699e-05,
+      "min_seconds": 2.004450000470115e-05,
+      "max_seconds": 0.0003592240000003244
+    },
+    {
+      "size_bytes": 8192,
+      "one_way_seconds": 2.016075000099704e-05,
+      "min_seconds": 1.9467999997857532e-05,
+      "max_seconds": 4.764650000055326e-05
+    },
+    {
+      "size_bytes": 65536,
+      "one_way_seconds": 3.324824999850762e-05,
+      "min_seconds": 2.1543500004383986e-05,
+      "max_seconds": 5.325549999923851e-05
+    },
+    {
+      "size_bytes": 262144,
+      "one_way_seconds": 4.943550000291452e-05,
+      "min_seconds": 4.4217999999318636e-05,
+      "max_seconds": 0.00010330349999776445
+    },
+    {
+      "size_bytes": 1048576,
+      "one_way_seconds": 0.00014928500000266354,
+      "min_seconds": 0.00012608050000295634,
+      "max_seconds": 0.00029274549999769306
+    },
+    {
+      "size_bytes": 4194304,
+      "one_way_seconds": 0.0005824505000013858,
+      "min_seconds": 0.0005587460000029409,
+      "max_seconds": 0.0011066880000001333
+    },
+    {
+      "size_bytes": 16777216,
+      "one_way_seconds": 0.002638739500003595,
+      "min_seconds": 0.0024454635000026315,
+      "max_seconds": 0.0035622855000028153
+    }
+  ],
+  "source": "ping-pong",
+  "measured_at": "2026-11-13 00:36:06",
+  "worker": "172.18.0.3"
+}

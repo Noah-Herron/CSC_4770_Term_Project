@@ -7,7 +7,7 @@ import time
 import numpy as np
 import requests
 
-MATRIX_ALGORITHMS = ("baseline", "summa", "summa2d_flat", "summa2d_binomial",
+MATRIX_ALGORITHMS = ("baseline", "summa", "kstream", "summa2d_flat", "summa2d_binomial",
                      "summa2d_knomial", "summa2d_chain", "summa2d_auto")
 
 
@@ -79,7 +79,7 @@ def wait_for_result(base_url, request_id, poll_interval):
         details = data["result"]
         print(f"Grid {details['grid'][0]}x{details['grid'][1]}, tiles {details['block_size']}, "
               f"{details['steps']} steps, broadcasts: {details['broadcasts_by_topology']}")
-    return result, elapsed, server_seconds, data.get("workers_used", []), data.get("result")
+    return result, elapsed, server_seconds, data.get("workers_used", []), data.get("result"), data.get("metrics")
 
 
 def main():
@@ -114,7 +114,7 @@ def main():
                                              args.algorithm, args.workers, args.seed, args.block_size)
         upload_seconds = time.perf_counter() - upload_start
 
-        result, compute_seconds, server_seconds, workers_used, details = wait_for_result(
+        result, compute_seconds, server_seconds, workers_used, details, run_metrics = wait_for_result(
             host, request_id, args.poll_interval)
 
         verified = None
@@ -138,6 +138,7 @@ def main():
         "workers_used": workers_used,
         "verified": verified,
         "details": details,
+        "metrics": run_metrics,
     }))
 
 

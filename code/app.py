@@ -12,6 +12,8 @@ from flask import Flask, jsonify, request
 
 from broadcast import (MAX_BROADCAST_BYTES, PEER_PORT, PeerListener, run_bcast_root,
                        run_bcast_worker, run_pingpong_root, run_pingpong_worker)
+import metrics
+from kstream import run_kstream_master, run_kstream_worker
 from protocol import SOCKET_TIMEOUT, collect_workers, recv_msg, send_msg
 from selector import DEFAULT_CALIBRATION, choose, default_segment_bytes, fit_calibration, load_json, predict
 from summa import get_grid_dims, run_summa_master, run_summa_worker
@@ -25,7 +27,7 @@ state_lock = threading.Lock()
 tasks_db = {}               # request_id -> tracking state
 job_queue = queue.Queue()   # requests waiting for the dispatcher, oldest first
 
-MATRIX_ALGORITHMS = ("baseline", "summa") + SUMMA2D_ALGORITHMS
+MATRIX_ALGORITHMS = ("baseline", "summa", "kstream") + SUMMA2D_ALGORITHMS
 DEFAULT_WORKERS = int(os.environ.get("NUM_WORKERS", "4"))
 BASELINE_CHUNK_ROWS = 2     # rows of A per baseline job
 WAIT_TIMEOUT_SECONDS = 60   # cap for ?wait=1 so a stuck job can't hang the request forever
@@ -40,6 +42,7 @@ DEFAULT_CALIBRATION_SIZES = [8, 1024, 8192, 65536, 262144, 1048576, 4194304, 167
 # FLASK API (INPUT & RESULTS)
 @app.post("/multiply")
 def receive_matrices():
+    memory = metrics.PeakMemory()  # the master's memory for this request, from parsing the upload on
     data = request.get_json(silent=True)
     try:
         if not isinstance(data, dict):
@@ -66,8 +69,10 @@ def receive_matrices():
         if num_workers < 1:
             raise ValueError("num_workers must be at least 1.")
     except KeyError as error:
+        memory.stop()
         return jsonify(error=f"Missing field: {error.args[0]}."), 400
     except (TypeError, ValueError) as error:
+        memory.stop()
         return jsonify(error=str(error)), 400
 
     request_id = str(uuid.uuid4())
@@ -87,6 +92,8 @@ def receive_matrices():
             "final_matrix": None,
             "error": None,
             "server_seconds": None,
+            "memory_meter": memory,
+            "upload_bytes": request.content_length,
         }
     job_queue.put({
         "request_id": request_id, "algorithm": algorithm,
@@ -119,6 +126,7 @@ def get_result(request_id):
                     server_seconds=task["server_seconds"],
                     workers_used=task["workers"],
                     result=task.get("result"),
+                    metrics=task.get("metrics"),
                 )
                 # The client fetches a result once; free it so finished runs don't pile up in memory
                 task["final_matrix"] = None
@@ -293,6 +301,7 @@ def run_job(server_socket, first_connection, first_host):
             task = tasks_db[job["request_id"]]
             task["status"] = "processing"
         started = time.perf_counter()
+        master_before = metrics.snapshot()
         kind = job.get("kind", "matrix")
 
         if kind in ("bcast", "calibrate"):
@@ -330,25 +339,32 @@ def run_job(server_socket, first_connection, first_host):
                     num_workers=job["num_workers"])
             elif job["algorithm"] == "summa":
                 final_matrix, result = run_summa_master(connections, A, B), None
+            elif job["algorithm"] == "kstream":
+                final_matrix, result = run_kstream_master(connections, A, B), None
             else:
                 final_matrix, result = run_baseline_master(connections, A, B, task), None
             # Keep it as a NumPy array (8 bytes a number, not ~32 as Python lists) until fetched
             final_matrix = np.asarray(final_matrix, dtype=np.float64)
             task["results"] = []  # baseline's row chunks are already assembled
 
+        server_seconds = time.perf_counter() - started
         for worker in connections:
             send_msg(worker, {"algorithm": "done"})
+        run_metrics = collect_metrics(connections, hosts, task, master_before)
 
         with state_lock:
             task.update(
                 final_matrix=final_matrix,
                 result=result,
-                server_seconds=time.perf_counter() - started,
+                server_seconds=server_seconds,
                 workers=sorted(hosts),
+                metrics=run_metrics,
                 status="completed",
             )
         print(f"Dispatcher: request {job['request_id']} completed", flush=True)
     except Exception as error:  # Keep the dispatcher alive no matter what one request does.
+        if job is not None and tasks_db.get(job["request_id"], {}).get("memory_meter"):
+            tasks_db[job["request_id"]]["memory_meter"].stop()
         if job is not None:
             with state_lock:
                 tasks_db[job["request_id"]].update(status="failed", error=str(error))
@@ -356,6 +372,27 @@ def run_job(server_socket, first_connection, first_host):
     finally:
         for worker in connections:
             worker.close()
+
+
+def collect_metrics(connections, hosts, task, master_before):
+    """After 'done', each worker sends what it measured; add the master's own numbers."""
+    workers = []
+    for rank, (conn, host) in enumerate(zip(connections, hosts)):
+        try:
+            conn.settimeout(10)
+            reply = recv_msg(conn)
+            if isinstance(reply, dict) and "metrics" in reply:
+                workers.append({**reply["metrics"], "rank": rank, "host": host})
+        except (OSError, EOFError, ValueError):
+            pass  # a worker from an older build sends nothing; the run itself still counts
+    meter = task.pop("memory_meter", None)
+    baseline, peak = meter.stop() if meter else (None, None)
+    used = metrics.delta(master_before)
+    return {
+        "master": {"baseline_rss_mb": baseline, "peak_rss_mb": peak, "bytes_sent": used["bytes_sent"],
+                   "bytes_received": used["bytes_received"], "upload_bytes": task.get("upload_bytes")},
+        "workers": workers,
+    }
 
 
 def run_tcp_server():
@@ -394,13 +431,19 @@ def run_worker():
                 connection.settimeout(None)  # Idle workers wait for a request.
                 send_msg(connection, "READY")
                 print("Worker: connected and sent READY", flush=True)
+                session = None
                 while True:
                     job = recv_msg(connection)
                     connection.settimeout(SOCKET_TIMEOUT)
+                    if session is None:
+                        session = metrics.Session()  # measure this request from its first message
                     if job["algorithm"] == "done":
+                        send_msg(connection, {"metrics": session.report()})
                         break
                     if job["algorithm"] == "summa":
                         run_summa_worker(connection, job)
+                    elif job["algorithm"] == "kstream":
+                        run_kstream_worker(connection, job)
                     elif job["algorithm"] == "summa2d":
                         run_summa2d_worker(connection, job, listener)
                     elif job["algorithm"] == "bcast":
@@ -408,7 +451,7 @@ def run_worker():
                     elif job["algorithm"] == "pingpong":
                         run_pingpong_worker(connection, job, listener)
                     else:
-                        result = np.asarray(job["A_chunk"]) @ np.asarray(job["B_matrix"])
+                        result = metrics.matmul(np.asarray(job["A_chunk"]), np.asarray(job["B_matrix"]))
                         send_msg(connection, {"start_row": job["start_row"], "C_chunk": result.tolist()})
                     connection.settimeout(None)  # Back to waiting for the next job.
         except (OSError, EOFError, ValueError, RuntimeError) as error:

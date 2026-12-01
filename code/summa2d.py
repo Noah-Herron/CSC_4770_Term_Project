@@ -31,6 +31,7 @@ import uuid
 
 import numpy as np
 
+import metrics
 from broadcast import Forwarder, connect_peer, recv_exact_into
 from protocol import SOCKET_TIMEOUT, recv_array, recv_msg, send_array, send_msg
 from selector import choose, default_segment_bytes
@@ -97,8 +98,10 @@ def plan_broadcasts(topology, m, n, K, p, q, b, k, calibration, table):
             return None  # nobody to send to
         if topology == "auto":
             pick = choose(size, receivers, calibration, table, k)
-            return {"t": pick["topology"], "k": pick.get("k") or k, "seg": pick["segment_bytes"]}
-        return {"t": topology, "k": k, "seg": default_segment_bytes(topology, size, receivers, calibration)}
+            return {"t": pick["topology"], "k": pick.get("k") or k, "seg": pick["segment_bytes"],
+                    "bytes": size, "receivers": receivers, "source": pick["source"]}
+        return {"t": topology, "k": k, "seg": default_segment_bytes(topology, size, receivers, calibration),
+                "bytes": size, "receivers": receivers}
 
     plan = []
     for l in range(math.ceil(K / b)):
@@ -153,15 +156,23 @@ def run_summa2d_master(connections, peer_addrs, A, B, topology="auto", block_siz
         stats.append(header)
     finished = time.perf_counter()
 
-    used = {}
+    used, picks = {}, {}
     for step in plan:
-        for choice in step["rows"] + step["cols"]:
-            if choice:
-                used[choice["t"]] = used.get(choice["t"], 0) + 1
+        for direction, choices in (("row", step["rows"]), ("col", step["cols"])):
+            for choice in choices:
+                if choice:
+                    used[choice["t"]] = used.get(choice["t"], 0) + 1
+                    # Which shape each broadcast size got: lets you check auto's choices afterwards
+                    key = (direction, choice["receivers"], choice["bytes"], choice["t"], choice.get("source"))
+                    picks[key] = picks.get(key, 0) + 1
     details = {
         "algorithm_variant": f"summa2d_{topology}",
         "grid": [p, q], "block_size": b, "steps": len(plan), "lookahead": lookahead,
         "broadcasts_by_topology": used,
+        "broadcast_picks": [
+            {"direction": d, "receivers": r, "bytes": b, "topology": t, "source": src, "count": count}
+            for (d, r, b, t, src), count in sorted(picks.items(), key=lambda item: item[0][:3])
+        ],
         "distribute_seconds": distributed - started,
         "compute_phase_seconds": finished - distributed,
         "max_worker_wait_seconds": max(s["wait_seconds"] for s in stats),
@@ -269,7 +280,7 @@ def run_summa2d_worker(control, job, listener):
             if isinstance(item, BaseException):
                 raise item
             computing = time.perf_counter()
-            C_local += item[0] @ item[1]
+            C_local += metrics.matmul(item[0], item[1])
             timing["gemm"] += time.perf_counter() - computing
         send_array(control, C_local, rank=job["rank"], grid_pos=[r, c],
                    wait_seconds=timing["wait"], gemm_seconds=timing["gemm"],

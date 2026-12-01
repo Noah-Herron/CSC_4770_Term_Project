@@ -18,6 +18,7 @@ import time
 import uuid
 import zlib
 
+import metrics
 from protocol import SOCKET_TIMEOUT, recv_msg, send_msg
 from topology import build_children, depth, parents_from_children
 
@@ -31,6 +32,7 @@ def _tune(sock):
 
 
 def recv_exact_into(sock, view):
+    metrics.add("bytes_received", len(view))
     while len(view):
         received = sock.recv_into(view)
         if received == 0:
@@ -117,6 +119,7 @@ class Forwarder:
             try:
                 for sock in self.socks:
                     sock.sendall(segment)
+                metrics.add("bytes_sent", len(segment) * len(self.socks))
             except OSError as error:
                 self.error = error
 
