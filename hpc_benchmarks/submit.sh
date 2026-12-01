@@ -16,25 +16,15 @@ done
 
 results=${BENCHMARK_RESULTS_DIR:-"$root/results/$mode"}
 [[ $results = /* ]] || results="$PWD/$results"
-python=${BENCHMARK_PYTHON:-"$root/.venv/bin/python"}
-if [[ $dry_run == true && ! -x $python && -z ${BENCHMARK_PYTHON:-} ]]; then
-    python=python3
-fi
-python=$(command -v -- "$python") || { echo "Create .venv or set BENCHMARK_PYTHON first." >&2; exit 1; }
-[[ $python = /* ]] || python="$PWD/$python"
-
-cd -- "$root"
-plan=$("$python" benchmark.py plan "$results" --mode "$mode")
-if [[ -z $plan ]]; then
-    echo "All $mode trials are complete in $results."
-    exit 0
+python=${BENCHMARK_PYTHON:-}
+if [[ $python == */* && $python != /* ]]; then
+    python="$PWD/$python"
 fi
 if [[ $dry_run == false ]]; then
-    "$python" -c 'import numpy' || { echo "Install requirements.txt first." >&2; exit 1; }
     command -v sbatch >/dev/null || { echo "Run this script on a Slurm login node with sbatch available." >&2; exit 1; }
 fi
 
-while read -r workers; do
+for workers in 4 8 16; do
     name="matmul-$mode-w$workers"
     command=(sbatch --parsable --job-name="$name" --chdir="$root" --cpus-per-task="$((workers + 1))"
         "$root/benchmark.slurm" "$results" "$workers" "$python" "$mode")
@@ -46,4 +36,4 @@ while read -r workers; do
         job_id=$("${command[@]}")
         printf '%s submitted as %s\n' "$name" "$job_id"
     fi
-done <<< "$plan"
+done

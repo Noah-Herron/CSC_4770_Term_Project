@@ -11,13 +11,13 @@ The full suite measures **50 runs per algorithm, matrix size, and worker count**
 
 ## Run on the cluster
 
-Put the repository on a filesystem shared by the Slurm login and compute nodes. Keep `hpc_benchmarks/` alongside `code/` so the benchmark can import the shared modules. Run the commands below from `hpc_benchmarks/` with Python 3.11 or newer. Load the Python module your site provides if needed.
+Put the repository on a filesystem shared by the Slurm login and compute nodes. Keep `hpc_benchmarks/` alongside `code/` so the benchmark can import the shared modules. Run the commands below from `hpc_benchmarks/`.
 
 Use an Impulse CPU partition available to your account. Run `sinfo -o '%P %a %l %c %m %G'` on the login node to see partition names, limits, and GPU resources. If the default partition is suitable, use the commands below as shown. Otherwise, set `SBATCH_PARTITION` to the CPU partition name before submitting. If your CPU allocation uses a different account, set `SBATCH_ACCOUNT` to that account.
 
+Run the submit script directly on the login node. Inside each allocation, the batch script clears prior Spack loads and loads `python@3.13.11`. The jobs use `hpc_benchmarks/venv` in the shared checkout. A lock lets one job at a time create the venv if needed and install the NumPy version in `requirements.txt`.
+
 ```bash
-python3 -m venv .venv
-.venv/bin/python -m pip install -r requirements.txt
 ./submit.sh --dry-run
 ./submit.sh --smoke
 ```
@@ -25,7 +25,7 @@ python3 -m venv .venv
 The smoke jobs run the four algorithms once on 100 × 100 matrices for each worker count. Check their Slurm logs or summarize the 12 results after completion.
 
 ```bash
-.venv/bin/python benchmark.py summarize results/smoke --mode smoke
+python3 benchmark.py summarize results/smoke --mode smoke
 ./submit.sh --pilot
 ```
 
@@ -34,7 +34,7 @@ The pilot runs one 10000 × 10000 trial per worker count. It checks the configur
 ```bash
 ./submit.sh
 # After the three jobs finish
-.venv/bin/python benchmark.py summarize results/full
+python3 benchmark.py summarize results/full
 ```
 
 `benchmark.slurm` requests 32 GB memory and a 24-hour limit for each CPU-only job. One Slurm task runs a coordinator and separate worker processes on one node. The figure's container counts become worker-process counts, with TCP loopback carrying messages.
@@ -51,7 +51,9 @@ The Slurm runner sets 50 repetitions for every matrix size and worker count. The
 
 Each job starts one trial at a time as an `srun` step inside its existing allocation. Up to three trials can run at once if all three jobs are active. The 24-hour limit applies to the entire job. Set `SBATCH_TIMELIMIT` at submission if your partition allows a longer job.
 
-Set `BENCHMARK_PYTHON` to use an existing Python environment. Set `BENCHMARK_RESULTS_DIR` for a separate result directory. Logs are under `logs/matmul-<mode>-w<count>/`. A trial saves its result after all four algorithms pass verification. If a job times out or fails, wait for the prior jobs for that mode to stop, then rerun the same submit command. Only worker counts with unfinished trials will get new jobs, and each job skips completed trials.
+Set `BENCHMARK_PYTHON` to the interpreter of an existing environment with NumPy installed to use it directly. For compute nodes with restricted package access, pip can install from a shared wheel directory using `PIP_NO_INDEX=1` and `PIP_FIND_LINKS`. The summary commands can use the login node's system Python 3.8 or newer.
+
+Set `BENCHMARK_RESULTS_DIR` for a separate result directory. Logs are under `logs/matmul-<mode>-w<count>/`. A trial saves its result after all four algorithms pass verification. If a job times out or fails, wait for the prior jobs for that mode to stop, then rerun the same submit command. The three jobs check their own progress, skip completed trials, and exit immediately if their worker count is already done.
 
 ## Compare the results
 
