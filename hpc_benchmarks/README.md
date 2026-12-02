@@ -1,6 +1,6 @@
 # Slurm matrix multiplication benchmark
 
-The full suite measures **50 runs per algorithm, matrix size, and worker count**. It covers 100, 1000, 2500, 5000, 7500, and 10000 square matrices with 4, 8, and 16 workers. A fresh full submission queues **three Slurm jobs**. Each job runs 300 trials sequentially for its worker count, and each trial times all four algorithms on the same node. The three jobs produce **3,600 timings** in total.
+The full suite measures **50 runs per algorithm, matrix size, and worker count**. It covers 100, 1000, 2500, 5000, 7500, and 10000 square matrices with 4, 8, and 16 workers. The complete suite produces **3,600 timings**.
 
 | Experiment | Algorithm |
 | --- | --- |
@@ -9,7 +9,31 @@ The full suite measures **50 runs per algorithm, matrix size, and worker count**
 | K-stream | `kstream` |
 | Row-chunk baseline | `baseline` |
 
+## Docker benchmark on Slurm
+
+From `hpc_benchmarks/` on the HPC login node, submit all 12 independent jobs with one command.
+
+```bash
+./submit.sh --docker
+```
+
+Each file in `jobs/` defines one worker count and algorithm. The launcher submits each file separately and applies the shared Slurm settings. Slurm can schedule the jobs concurrently as resources allow. Use `./submit.sh --docker --dry-run` to preview the 12 submissions, or `./submit.sh --docker --workers 4 --algorithm summa --smoke` to check a single combination on the cluster. Use `--no-baseline` to submit the nine other jobs.
+
+The Docker jobs require an approved local Docker daemon on each allocated compute node. They build the benchmark image on that node by default. Set `BENCHMARK_DOCKER_IMAGE` to an image built with this directory's Dockerfile and already available on the compute node to run without building there. Python and NumPy run inside the containers. The Slurm script uses Spack Python to launch them.
+
+Each Slurm job places the matrix input and verification service, a coordinator that splits the work and aggregates results, and 4, 8, or 16 multiplication containers on one compute node. The services exchange matrices over TCP on a private Docker bridge. Every container has its own allocated CPU slot, so the jobs request 6, 10, or 18 slots. Timings include worker dispatch and aggregation and exclude image builds, container startup, input upload, result download, and NumPy verification.
+
+Docker trial files go under `results/docker-full` or `results/docker-smoke`, with a subdirectory for each worker count and algorithm. Rerun the same command after a job stops to resume that combination. The launcher also reuses compatible timings saved by the earlier Docker runner.
+
+```bash
+python3 benchmark.py summarize results/docker-full --allow-incomplete
+```
+
+The report records the execution environment and Slurm job ID. Baseline speedups compare runs with the same worker count, matrix size, and seed. Independently scheduled runs can land on different nodes, so keep the recorded hostnames when interpreting those ratios.
+
 ## Run on the cluster
+
+The commands in this section run the process benchmark. A full submission queues three jobs. Each job runs all four algorithms for every trial of its worker count.
 
 Put the repository on a filesystem shared by the Slurm login and compute nodes. Keep `hpc_benchmarks/` alongside `code/` so the benchmark can import the shared modules. Run the commands below from `hpc_benchmarks/`.
 
@@ -37,7 +61,7 @@ The pilot runs one 10000 × 10000 trial per worker count. It checks the configur
 python3 benchmark.py summarize results/full
 ```
 
-`benchmark.slurm` requests 32 GB memory and a 24-hour limit for each CPU-only job. One Slurm task runs a coordinator and separate worker processes on one node. The figure's container counts become worker-process counts, with TCP loopback carrying messages.
+`submit.sh` requests 32 GB memory and a 24-hour limit for each CPU-only job. One Slurm task runs a coordinator and separate worker processes on one node. The figure's container counts become worker-process counts, with TCP loopback carrying messages.
 
 | Worker processes | CPU slots for workers | CPU slot for coordinator | Total requested |
 | ---: | ---: | ---: | ---: |

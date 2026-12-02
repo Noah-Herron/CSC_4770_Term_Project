@@ -1,0 +1,2 @@
+#!/bin/bash -l
+source ./benchmark.slurm "${1:?Submit this job with ./submit.sh}" 4 "" "$2" false docker kstream

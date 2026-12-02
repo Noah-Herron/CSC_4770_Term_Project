@@ -37,26 +37,31 @@ def algorithm_order(repeat):
     return ALGORITHMS[offset:] + ALGORITHMS[:offset]
 
 
-def case_path(root, workers, index):
-    return root / f"workers-{workers}" / f"trial-{index:03d}.json"
+def case_path(root, workers, index, algorithm=None):
+    directory = root / f"workers-{workers}"
+    if algorithm is not None:
+        directory /= algorithm
+    return directory / f"trial-{index:03d}.json"
 
 
-def read_case(root, workers, index):
-    path = case_path(root, workers, index)
+def read_case(root, workers, index, algorithm=None):
+    path = case_path(root, workers, index, algorithm)
     try:
         data = json.loads(path.read_text())
     except FileNotFoundError:
         return None
     info = case_info(workers, index)
+    order = algorithm_order(info["run"])
+    valid_orders = (
+        (order, tuple(name for name in order if name != "baseline"))
+        if algorithm is None else ((algorithm,),)
+    )
     try:
         timings = data["timings"]
         valid = (
             data["schema_version"] == 1
             and all(data[key] == value for key, value in info.items())
-            and tuple(row["algorithm"] for row in timings) in (
-                algorithm_order(info["run"]),
-                tuple(name for name in algorithm_order(info["run"]) if name != "baseline"),
-            )
+            and tuple(row["algorithm"] for row in timings) in valid_orders
             and all(row["verified"] is True and math.isfinite(row["server_seconds"])
                     and row["server_seconds"] > 0 for row in timings)
         )
@@ -67,11 +72,30 @@ def read_case(root, workers, index):
     return data
 
 
-def pending_indices(root, mode, workers, no_baseline=False):
+def check_execution(path, case, execution):
+    if case.get("execution", "process") != execution:
+        raise ValueError(f"Result belongs to a different execution environment: {path}")
+
+
+def completed_case(root, workers, index, execution, algorithm=None):
+    combined = read_case(root, workers, index)
+    if combined is not None:
+        check_execution(case_path(root, workers, index), combined, execution)
+        if algorithm is None or any(row["algorithm"] == algorithm for row in combined["timings"]):
+            return combined
+    if algorithm is not None:
+        separate = read_case(root, workers, index, algorithm)
+        if separate is not None:
+            check_execution(case_path(root, workers, index, algorithm), separate, execution)
+            return separate
+    return None
+
+
+def pending_indices(root, mode, workers, no_baseline=False, execution="process", algorithm=None):
     pending = []
     for index in indices_for(mode):
-        case = read_case(root, workers, index)
-        if case is None or (not no_baseline and len(case["timings"]) < len(ALGORITHMS)):
+        case = completed_case(root, workers, index, execution, algorithm)
+        if case is None or (algorithm is None and not no_baseline and len(case["timings"]) < len(ALGORITHMS)):
             pending.append(index)
     return pending
 
@@ -98,13 +122,15 @@ def verify_result(result, expected):
             raise RuntimeError(f"NumPy verification failed for output rows {start}:{min(start + 256, len(expected))}")
 
 
-def run_case(root, workers, index, no_baseline=False):
-    path = case_path(root, workers, index)
+def run_case(root, workers, index, no_baseline=False, docker_multiply=None, selected_algorithm=None):
+    path = case_path(root, workers, index, selected_algorithm)
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.with_suffix(".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        existing = read_case(root, workers, index)
-        if existing is not None and (no_baseline or len(existing["timings"]) == len(ALGORITHMS)):
+        execution = "docker" if docker_multiply is not None else "process"
+        existing = completed_case(root, workers, index, execution, selected_algorithm)
+        if existing is not None and (selected_algorithm is not None or no_baseline or
+                                     len(existing["timings"]) == len(ALGORITHMS)):
             print(f"Already complete: {path}")
             return
 
@@ -114,15 +140,18 @@ def run_case(root, workers, index, no_baseline=False):
             os.environ[name] = "1"
         os.environ.update(SUMMA2D_BLOCK="256", SUMMA2D_LOOKAHEAD="2")
         cpus = sorted(os.sched_getaffinity(0))
-        if len(cpus) < workers + 1:
-            raise RuntimeError(f"Need {workers + 1} allocated CPUs, found {len(cpus)}")
-        os.sched_setaffinity(0, {cpus[0]})
-
+        if docker_multiply is None:
+            if len(cpus) < workers + 1:
+                raise RuntimeError(f"Need {workers + 1} allocated CPUs, found {len(cpus)}")
+            os.sched_setaffinity(0, {cpus[0]})
+            from runtime import multiply
+        else:
+            multiply = docker_multiply
         import numpy as np
-        from runtime import multiply
 
         info = case_info(workers, index)
-        print(f"Starting {info} on {socket.gethostname()}", flush=True)
+        hostname = os.environ.get("BENCHMARK_HOSTNAME", socket.gethostname())
+        print(f"Starting {info} on {hostname} ({execution})", flush=True)
         rng = np.random.default_rng(info["seed"])
         shape = (info["size"], info["size"])
         A = rng.integers(1, 10, shape).astype(np.float64)
@@ -134,7 +163,9 @@ def run_case(root, workers, index, no_baseline=False):
                 for key in ("hostname", "numpy_version", "slurm_job_id"):
                     row.setdefault(key, existing[key])
         completed = {row["algorithm"] for row in timings}
-        for algorithm in algorithm_order(info["run"]):
+        order = algorithm_order(info["run"])
+        requested = (selected_algorithm,) if selected_algorithm is not None else order
+        for algorithm in requested:
             if algorithm in completed or (no_baseline and algorithm == "baseline"):
                 continue
             print(f"Running {algorithm}", flush=True)
@@ -143,15 +174,18 @@ def run_case(root, workers, index, no_baseline=False):
             del result
             timings.append({
                 "algorithm": algorithm, "server_seconds": seconds, "verified": True,
-                "hostname": socket.gethostname(), "numpy_version": np.__version__,
+                "hostname": hostname, "numpy_version": np.__version__,
                 "slurm_job_id": os.environ.get("SLURM_JOB_ID", ""), **details,
             })
             print(f"{algorithm}: {seconds:.6f} s, verified", flush=True)
 
-        timings.sort(key=lambda row: algorithm_order(info["run"]).index(row["algorithm"]))
+        timings.sort(key=lambda row: order.index(row["algorithm"]))
+        cpu_ids = cpus[:workers + 1]
+        if execution == "docker":
+            cpu_ids = [int(cpu) for cpu in os.environ["BENCHMARK_CPU_IDS"].split(",")]
         data = {
-            **info, "schema_version": 1, "hostname": socket.gethostname(), "numpy_version": np.__version__,
-            "slurm_job_id": os.environ.get("SLURM_JOB_ID", ""), "cpu_ids": cpus[:workers + 1], "timings": timings,
+            **info, "schema_version": 1, "execution": execution, "hostname": hostname, "numpy_version": np.__version__,
+            "slurm_job_id": os.environ.get("SLURM_JOB_ID", ""), "cpu_ids": cpu_ids, "timings": timings,
         }
         temp = path.with_suffix(".tmp")
         temp.write_text(json.dumps(data, indent=2, allow_nan=False) + "\n")
@@ -166,30 +200,52 @@ def write_csv(path, fields, rows):
         writer.writerows(rows)
 
 
+def saved_timings(root, workers, index):
+    combined = read_case(root, workers, index)
+    if combined is not None:
+        for position, timing in enumerate(combined["timings"], start=1):
+            yield case_path(root, workers, index), combined, position, timing
+
+    recorded = {timing["algorithm"] for timing in combined["timings"]} if combined is not None else set()
+    for algorithm in ALGORITHMS:
+        if algorithm not in recorded:
+            separate = read_case(root, workers, index, algorithm)
+            if separate is not None:
+                yield case_path(root, workers, index, algorithm), separate, 1, separate["timings"][0]
+
+
 def summarize(root, mode, allow_incomplete):
     root.mkdir(parents=True, exist_ok=True)
     raw = []
     groups = {}
     missing = []
+    execution = None
     for workers in WORKER_COUNTS:
         for index in indices_for(mode):
-            case = read_case(root, workers, index)
-            if case is None:
-                missing.append(case_info(workers, index))
+            timings = list(saved_timings(root, workers, index))
+            info = case_info(workers, index)
+            if not timings:
+                missing.append(info)
                 continue
-            baseline_seconds = next((row["server_seconds"] for row in case["timings"] if row["algorithm"] == "baseline"), None)
-            if baseline_seconds is None:
-                missing.append({**case_info(workers, index), "algorithm": "baseline"})
-            for position, timing in enumerate(case["timings"], start=1):
+            by_algorithm = {row["algorithm"]: row["server_seconds"] for _, _, _, row in timings}
+            baseline_seconds = by_algorithm.get("baseline")
+            for algorithm in ALGORITHMS:
+                if algorithm not in by_algorithm:
+                    missing.append({**info, "algorithm": algorithm})
+            for path, case, position, timing in timings:
+                if execution is None:
+                    execution = case.get("execution", "process")
+                check_execution(path, case, execution)
                 algorithm = timing["algorithm"]
                 seconds = timing["server_seconds"]
                 speedup = baseline_seconds / seconds if baseline_seconds is not None else None
                 raw.append({
-                    **case_info(workers, index), "algorithm": algorithm, "order": position,
+                    **info, "algorithm": algorithm, "order": position,
                     "server_seconds": seconds, "speedup_vs_baseline": speedup if speedup is not None else "", "verified": timing["verified"],
                     "hostname": timing.get("hostname", case["hostname"]),
                     "numpy_version": timing.get("numpy_version", case["numpy_version"]),
                     "slurm_job_id": timing.get("slurm_job_id", case["slurm_job_id"]),
+                    "execution": execution,
                 })
                 groups.setdefault((case["size"], workers, algorithm), []).append((seconds, speedup))
 
@@ -203,12 +259,14 @@ def summarize(root, mode, allow_incomplete):
             "median_server_seconds": statistics.median(times), "q1_server_seconds": q1, "q3_server_seconds": q3,
             "median_paired_speedup_vs_baseline": statistics.median(paired_speedups) if paired_speedups else "",
             "paired_baseline_runs": len(paired_speedups),
+            "execution": execution,
         })
 
     write_csv(root / "runs.csv", ("workers", "size", "run", "seed", "algorithm", "order", "server_seconds",
-              "speedup_vs_baseline", "verified", "hostname", "numpy_version", "slurm_job_id"), raw)
+              "speedup_vs_baseline", "verified", "hostname", "numpy_version", "slurm_job_id", "execution"), raw)
     write_csv(root / "summary.csv", ("size", "workers", "algorithm", "completed_runs", "median_server_seconds",
-              "q1_server_seconds", "q3_server_seconds", "median_paired_speedup_vs_baseline", "paired_baseline_runs"), stats)
+              "q1_server_seconds", "q3_server_seconds", "median_paired_speedup_vs_baseline", "paired_baseline_runs",
+              "execution"), stats)
     write_csv(root / "missing.csv", ("workers", "size", "run", "seed", "algorithm"), missing)
     expected = len(WORKER_COUNTS) * len(indices_for(mode)) * len(ALGORITHMS)
     print(f"{len(raw)}/{expected} verified timings. CSVs in {root}")

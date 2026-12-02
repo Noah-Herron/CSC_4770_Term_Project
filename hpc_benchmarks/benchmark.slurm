@@ -1,18 +1,8 @@
 #!/bin/bash -l
-#SBATCH --account=ms-ntherron42
-#SBATCH --nodes=1
-#SBATCH --ntasks=1
-#SBATCH --threads-per-core=1
-#SBATCH --mem=32G
-#SBATCH --time=24:00:00
-#SBATCH --mail-user=ntherron42@tntech.edu
-#SBATCH --mail-type=FAIL
-#SBATCH --output=logs/%x/%x_%j.out
-#SBATCH --error=logs/%x/%x_%j.err
 
 set -eo pipefail
 
-if (($# != 5)); then
+if (($# < 5 || $# > 7)); then
     echo "Submit with ./submit.sh to set up log paths, Python, and the benchmark mode." >&2
     exit 2
 fi
@@ -21,6 +11,8 @@ workers=$2
 python=$3
 mode=$4
 no_baseline=$5
+execution=${6:-process}
+algorithm=${7:-}
 options=()
 if [[ $no_baseline == true ]]; then
     options+=(--no-baseline)
@@ -30,6 +22,12 @@ spack unload -a
 unset PYTHONPATH PYTHONHOME
 spack load python@3.13.11
 set -u
+
+if [[ $execution == docker ]]; then
+    command -v docker >/dev/null || { echo "Docker is required on the allocated compute node." >&2; exit 1; }
+    exec srun --ntasks=1 --cpus-per-task="${SLURM_CPUS_PER_TASK:?}" --cpu-bind=threads \
+        python3 -u docker_runtime.py launch "$results" "$workers" "$mode" "$algorithm" </dev/null
+fi
 
 plan=$(python3 benchmark.py plan "$results" --mode "$mode" --workers "$workers" "${options[@]}")
 if [[ -z $plan ]]; then
