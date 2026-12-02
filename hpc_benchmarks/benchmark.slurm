@@ -12,7 +12,7 @@
 
 set -eo pipefail
 
-if (($# != 4)); then
+if (($# != 5)); then
     echo "Submit with ./submit.sh to set up log paths, Python, and the benchmark mode." >&2
     exit 2
 fi
@@ -20,13 +20,18 @@ results=$1
 workers=$2
 python=$3
 mode=$4
+no_baseline=$5
+options=()
+if [[ $no_baseline == true ]]; then
+    options+=(--no-baseline)
+fi
 
 spack unload -a
 unset PYTHONPATH PYTHONHOME
 spack load python@3.13.11
 set -u
 
-plan=$(python3 benchmark.py plan "$results" --mode "$mode" --workers "$workers")
+plan=$(python3 benchmark.py plan "$results" --mode "$mode" --workers "$workers" "${options[@]}")
 if [[ -z $plan ]]; then
     echo "All $mode trials with $workers workers are complete in $results."
     exit 0
@@ -49,5 +54,5 @@ fi
 
 while read -r index; do
     srun --ntasks=1 --cpus-per-task="${SLURM_CPUS_PER_TASK:?}" --cpu-bind=threads \
-        "$python" -u benchmark.py run "$results" "$workers" "$index" </dev/null
+        "$python" -u benchmark.py run "$results" "$workers" "$index" "${options[@]}" </dev/null
 done <<< "$plan"

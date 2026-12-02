@@ -53,7 +53,10 @@ def read_case(root, workers, index):
         valid = (
             data["schema_version"] == 1
             and all(data[key] == value for key, value in info.items())
-            and tuple(row["algorithm"] for row in timings) == algorithm_order(info["run"])
+            and tuple(row["algorithm"] for row in timings) in (
+                algorithm_order(info["run"]),
+                tuple(name for name in algorithm_order(info["run"]) if name != "baseline"),
+            )
             and all(row["verified"] is True and math.isfinite(row["server_seconds"])
                     and row["server_seconds"] > 0 for row in timings)
         )
@@ -64,18 +67,23 @@ def read_case(root, workers, index):
     return data
 
 
-def pending_indices(root, mode, workers):
-    return [index for index in indices_for(mode) if read_case(root, workers, index) is None]
+def pending_indices(root, mode, workers, no_baseline=False):
+    pending = []
+    for index in indices_for(mode):
+        case = read_case(root, workers, index)
+        if case is None or (not no_baseline and len(case["timings"]) < len(ALGORITHMS)):
+            pending.append(index)
+    return pending
 
 
-def print_plan(root, mode, workers):
+def print_plan(root, mode, workers, no_baseline):
     if workers is not None:
-        for index in pending_indices(root, mode, workers):
+        for index in pending_indices(root, mode, workers, no_baseline):
             print(index)
         return
 
     for count in WORKER_COUNTS:
-        if pending_indices(root, mode, count):
+        if pending_indices(root, mode, count, no_baseline):
             print(count)
 
 
@@ -90,12 +98,13 @@ def verify_result(result, expected):
             raise RuntimeError(f"NumPy verification failed for output rows {start}:{min(start + 256, len(expected))}")
 
 
-def run_case(root, workers, index):
+def run_case(root, workers, index, no_baseline=False):
     path = case_path(root, workers, index)
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.with_suffix(".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        if read_case(root, workers, index) is not None:
+        existing = read_case(root, workers, index)
+        if existing is not None and (no_baseline or len(existing["timings"]) == len(ALGORITHMS)):
             print(f"Already complete: {path}")
             return
 
@@ -119,15 +128,27 @@ def run_case(root, workers, index):
         A = rng.integers(1, 10, shape).astype(np.float64)
         B = rng.integers(1, 10, shape).astype(np.float64)
         expected = A @ B
-        timings = []
+        timings = [] if existing is None else existing["timings"][:]
+        if existing is not None:
+            for row in timings:
+                for key in ("hostname", "numpy_version", "slurm_job_id"):
+                    row.setdefault(key, existing[key])
+        completed = {row["algorithm"] for row in timings}
         for algorithm in algorithm_order(info["run"]):
+            if algorithm in completed or (no_baseline and algorithm == "baseline"):
+                continue
             print(f"Running {algorithm}", flush=True)
             result, seconds, details = multiply(algorithm, A, B, cpus[1:workers + 1])
             verify_result(result, expected)
             del result
-            timings.append({"algorithm": algorithm, "server_seconds": seconds, "verified": True, **details})
+            timings.append({
+                "algorithm": algorithm, "server_seconds": seconds, "verified": True,
+                "hostname": socket.gethostname(), "numpy_version": np.__version__,
+                "slurm_job_id": os.environ.get("SLURM_JOB_ID", ""), **details,
+            })
             print(f"{algorithm}: {seconds:.6f} s, verified", flush=True)
 
+        timings.sort(key=lambda row: algorithm_order(info["run"]).index(row["algorithm"]))
         data = {
             **info, "schema_version": 1, "hostname": socket.gethostname(), "numpy_version": np.__version__,
             "slurm_job_id": os.environ.get("SLURM_JOB_ID", ""), "cpu_ids": cpus[:workers + 1], "timings": timings,
@@ -156,34 +177,39 @@ def summarize(root, mode, allow_incomplete):
             if case is None:
                 missing.append(case_info(workers, index))
                 continue
-            baseline_seconds = next(row["server_seconds"] for row in case["timings"] if row["algorithm"] == "baseline")
+            baseline_seconds = next((row["server_seconds"] for row in case["timings"] if row["algorithm"] == "baseline"), None)
+            if baseline_seconds is None:
+                missing.append({**case_info(workers, index), "algorithm": "baseline"})
             for position, timing in enumerate(case["timings"], start=1):
                 algorithm = timing["algorithm"]
                 seconds = timing["server_seconds"]
-                speedup = baseline_seconds / seconds
+                speedup = baseline_seconds / seconds if baseline_seconds is not None else None
                 raw.append({
                     **case_info(workers, index), "algorithm": algorithm, "order": position,
-                    "server_seconds": seconds, "speedup_vs_baseline": speedup, "verified": timing["verified"],
-                    "hostname": case["hostname"], "numpy_version": case["numpy_version"],
-                    "slurm_job_id": case["slurm_job_id"],
+                    "server_seconds": seconds, "speedup_vs_baseline": speedup if speedup is not None else "", "verified": timing["verified"],
+                    "hostname": timing.get("hostname", case["hostname"]),
+                    "numpy_version": timing.get("numpy_version", case["numpy_version"]),
+                    "slurm_job_id": timing.get("slurm_job_id", case["slurm_job_id"]),
                 })
                 groups.setdefault((case["size"], workers, algorithm), []).append((seconds, speedup))
 
     stats = []
     for (size, workers, algorithm), pairs in sorted(groups.items()):
         times, speedups = zip(*pairs)
+        paired_speedups = [speedup for speedup in speedups if speedup is not None]
         q1, _, q3 = statistics.quantiles(times, n=4, method="inclusive") if len(times) > 1 else (times[0],) * 3
         stats.append({
             "size": size, "workers": workers, "algorithm": algorithm, "completed_runs": len(times),
             "median_server_seconds": statistics.median(times), "q1_server_seconds": q1, "q3_server_seconds": q3,
-            "median_paired_speedup_vs_baseline": statistics.median(speedups),
+            "median_paired_speedup_vs_baseline": statistics.median(paired_speedups) if paired_speedups else "",
+            "paired_baseline_runs": len(paired_speedups),
         })
 
     write_csv(root / "runs.csv", ("workers", "size", "run", "seed", "algorithm", "order", "server_seconds",
               "speedup_vs_baseline", "verified", "hostname", "numpy_version", "slurm_job_id"), raw)
     write_csv(root / "summary.csv", ("size", "workers", "algorithm", "completed_runs", "median_server_seconds",
-              "q1_server_seconds", "q3_server_seconds", "median_paired_speedup_vs_baseline"), stats)
-    write_csv(root / "missing.csv", ("workers", "size", "run", "seed"), missing)
+              "q1_server_seconds", "q3_server_seconds", "median_paired_speedup_vs_baseline", "paired_baseline_runs"), stats)
+    write_csv(root / "missing.csv", ("workers", "size", "run", "seed", "algorithm"), missing)
     expected = len(WORKER_COUNTS) * len(indices_for(mode)) * len(ALGORITHMS)
     print(f"{len(raw)}/{expected} verified timings. CSVs in {root}")
     return 1 if missing and not allow_incomplete else 0
@@ -202,14 +228,16 @@ def main():
             subparser.add_argument("--mode", choices=MODES, default="full")
     commands.choices["plan"].add_argument("--workers", type=int, choices=WORKER_COUNTS,
                                           help="List pending trial IDs for one worker count")
+    for command in ("plan", "run"):
+        commands.choices[command].add_argument("--no-baseline", action="store_true")
     commands.choices["summarize"].add_argument("--allow-incomplete", action="store_true")
     args = parser.parse_args()
     if args.command == "plan":
-        print_plan(args.result_dir, args.mode, args.workers)
+        print_plan(args.result_dir, args.mode, args.workers, args.no_baseline)
     elif args.command == "run":
         if args.index not in indices_for("full"):
             parser.error(f"TRIAL_INDEX must be between 0 and {len(indices_for('full')) - 1}")
-        run_case(args.result_dir, args.workers, args.index)
+        run_case(args.result_dir, args.workers, args.index, args.no_baseline)
     else:
         return summarize(args.result_dir, args.mode, args.allow_incomplete)
     return 0

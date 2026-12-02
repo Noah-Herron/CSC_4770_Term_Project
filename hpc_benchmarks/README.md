@@ -57,6 +57,10 @@ Set `BENCHMARK_RESULTS_DIR` for a separate result directory. Logs are under `log
 
 ## Compare the results
 
+To finish the three faster algorithms after stopping the original jobs, wait until all original jobs have stopped, then run `bash ./submit_remaining.sh`. It submits three jobs using `results/full`, keeps completed four-algorithm trials, and runs SUMMA, group SUMMA, and K-stream for unfinished trials. An interrupted trial has no saved result until all its algorithms finish, so the three algorithms will rerun for that trial. Rerun the same command after a timeout to resume.
+
+Run `python3 benchmark.py summarize results/full --allow-incomplete` after the jobs finish. The CSVs include the baseline timings already saved. Missing baseline results have empty speedup fields, and `paired_baseline_runs` gives the number of paired ratios used for each median. `missing.csv` identifies trials without a baseline. Without `--allow-incomplete`, the summarizer reports an incomplete suite and exits with status 1.
+
 - `runs.csv` contains each verified time, seed, position in the execution order, and paired speedup against baseline.
 - `summary.csv` reports count, median, and quartiles for each algorithm, matrix size, and worker count. Its speedup is the median of the trial-level ratios `baseline seconds / algorithm seconds`.
 - `missing.csv` lists unfinished trials. The summarizer exits with status 1 for an incomplete suite unless `--allow-incomplete` is passed.
