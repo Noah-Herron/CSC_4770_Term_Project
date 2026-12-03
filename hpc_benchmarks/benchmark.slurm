@@ -21,12 +21,15 @@ fi
 spack unload -a
 unset PYTHONPATH PYTHONHOME
 spack load python@3.13.11
+if [[ $execution == singularity ]]; then
+    spack load singularityce@4.3.3
+fi
 set -u
 
-if [[ $execution == docker ]]; then
-    command -v docker >/dev/null || { echo "Docker is required on the allocated compute node." >&2; exit 1; }
+if [[ $execution != process ]]; then
+    command -v "$execution" >/dev/null || { echo "$execution is required on the allocated compute node." >&2; exit 1; }
     exec srun --ntasks=1 --cpus-per-task="${SLURM_CPUS_PER_TASK:?}" --cpu-bind=threads \
-        python3 -u docker_runtime.py launch "$results" "$workers" "$mode" "$algorithm" </dev/null
+        python3 -u docker_runtime.py launch "$results" "$workers" "$mode" "$algorithm" --execution "$execution" </dev/null
 fi
 
 plan=$(python3 benchmark.py plan "$results" --mode "$mode" --workers "$workers" "${options[@]}")

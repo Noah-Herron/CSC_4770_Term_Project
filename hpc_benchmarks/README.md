@@ -31,6 +31,28 @@ python3 benchmark.py summarize results/docker-full --allow-incomplete
 
 The report records the execution environment and Slurm job ID. Baseline speedups compare runs with the same worker count, matrix size, and seed. Independently scheduled runs can land on different nodes, so keep the recorded hostnames when interpreting those ratios.
 
+## SingularityCE benchmark on Slurm
+
+If SingularityCE meets your course requirements, prepare the image and pinned NumPy package once from `hpc_benchmarks/` on an allocated compute node.
+
+```bash
+spack load singularityce@4.3.3
+mkdir -p .singularity/packages
+singularity pull .singularity/python.sif docker://python:3.13-slim
+singularity exec --cleanenv --bind "$PWD:/benchmark" .singularity/python.sif \
+    python -m pip install --target /benchmark/.singularity/packages -r /benchmark/requirements.txt
+```
+
+Then, from the login node, submit one smoke job using the class account. After it passes, submit the full suite.
+
+```bash
+SBATCH_ACCOUNT=ai4200-001-2026f ./submit.sh --singularity --workers 4 --algorithm summa2d_auto --smoke
+SBATCH_ACCOUNT=ai4200-001-2026f ./submit.sh --singularity
+python3 benchmark.py summarize results/singularity-full --allow-incomplete
+```
+
+The launcher submits the same 12 worker count and algorithm combinations. It starts separate SingularityCE containers for input, coordination, and multiplication. They communicate over TCP on the compute node's loopback interface with dynamically assigned ports. Results record `execution=singularity` and go under `results/singularity-full` or `results/singularity-smoke`.
+
 ## Run on the cluster
 
 The commands in this section run the process benchmark. A full submission queues three jobs. Each job runs all four algorithms for every trial of its worker count.

@@ -1,4 +1,5 @@
 .venv/
+.singularity/
 venv/
 logs/
 results/

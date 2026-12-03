@@ -17,6 +17,7 @@ while (($#)); do
         --dry-run) dry_run=true ;;
         --no-baseline) no_baseline=true ;;
         --docker) execution=docker; service_cpus=2 ;;
+        --singularity) execution=singularity; service_cpus=2 ;;
         --workers)
             case ${2:-} in
                 4|8|16) worker_counts=("$2"); shift ;;
@@ -27,14 +28,14 @@ while (($#)); do
                 summa|summa2d_auto|kstream|baseline) selected_algorithm=$2; shift ;;
                 *) echo "--algorithm requires summa, summa2d_auto, kstream, or baseline." >&2; exit 2 ;;
             esac ;;
-        *) echo "Usage: $0 [--smoke | --pilot] [--dry-run] [--no-baseline] [--docker] [--workers N] [--algorithm NAME]" >&2; exit 2 ;;
+        *) echo "Usage: $0 [--smoke | --pilot] [--dry-run] [--no-baseline] [--docker | --singularity] [--workers N] [--algorithm NAME]" >&2; exit 2 ;;
     esac
     shift
 done
 
 run_name=$mode
-if [[ $execution == docker ]]; then
-    run_name="docker-$mode"
+if [[ $execution != process ]]; then
+    run_name="$execution-$mode"
     if [[ -n $selected_algorithm ]]; then
         if [[ $selected_algorithm == baseline && $no_baseline == true ]]; then
             echo "--algorithm baseline and --no-baseline cannot be combined." >&2
@@ -44,7 +45,7 @@ if [[ $execution == docker ]]; then
     fi
 else
     if [[ -n $selected_algorithm ]]; then
-        echo "--algorithm requires --docker." >&2
+        echo "--algorithm requires --docker or --singularity." >&2
         exit 2
     fi
     algorithms=("")
@@ -76,8 +77,8 @@ for workers in "${worker_counts[@]}"; do
         fi
         name="matmul-$run_name-w$workers${algorithm:+-$algorithm}"
         command=(sbatch "${batch_options[@]}" --job-name="$name" --cpus-per-task="$((workers + service_cpus))")
-        if [[ $execution == docker ]]; then
-            command+=("$root/jobs/w$workers-$algorithm.slurm" "$results" "$mode")
+        if [[ $execution != process ]]; then
+            command+=("$root/jobs/w$workers-$algorithm.slurm" "$results" "$mode" "$execution")
         else
             command+=("$root/benchmark.slurm" "$results" "$workers" "$python" "$mode" "$no_baseline")
         fi

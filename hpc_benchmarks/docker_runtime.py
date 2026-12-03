@@ -1,13 +1,15 @@
-"""Launch one Docker benchmark job, or serve one of its container roles."""
+"""Launch one container benchmark job, or serve one of its container roles."""
 
 import argparse
+import json
 import os
 import signal
 import socket
 import subprocess
+import tempfile
 import time
 import uuid
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from pathlib import Path
 
 from benchmark import ALGORITHMS, MODES, WORKER_COUNTS, pending_indices, run_case
@@ -15,6 +17,14 @@ from benchmark import ALGORITHMS, MODES, WORKER_COUNTS, pending_indices, run_cas
 COORDINATOR = ("coordinator", 6000)
 WORKER_PORT = 6001
 PEER_PORT = 7000
+LOOPBACK = "127.0.0.1"
+
+
+def publish_ports(path, *ports):
+    destination = Path(path)
+    temporary = destination.with_suffix(".tmp")
+    temporary.write_text(json.dumps(ports))
+    temporary.replace(destination)
 
 
 def connect(address):
@@ -38,9 +48,13 @@ def serve_container_worker():
     from broadcast import PeerListener
     from runtime import serve_worker, tune
 
-    listener = PeerListener(port=PEER_PORT)
+    ready_file = os.environ.get("BENCHMARK_READY_FILE")
+    host = LOOPBACK if ready_file else "0.0.0.0"
+    listener = PeerListener(port=0 if ready_file else PEER_PORT, host=host)
     try:
-        with socket.create_server(("0.0.0.0", WORKER_PORT)) as server:
+        with socket.create_server((host, 0 if ready_file else WORKER_PORT)) as server:
+            if ready_file:
+                publish_ports(ready_file, server.getsockname()[1], listener.port)
             while True:
                 connection, _ = server.accept()
                 with connection:
@@ -54,8 +68,18 @@ def serve_coordinator(workers):
     from protocol import recv_array, recv_msg, send_array, send_msg
     from runtime import distribute, tune
 
-    peers = [(f"worker-{rank}", PEER_PORT) for rank in range(workers)]
-    with socket.create_server(("0.0.0.0", COORDINATOR[1])) as server:
+    ready_file = os.environ.get("BENCHMARK_READY_FILE")
+    if ready_file:
+        worker_ports = json.loads(os.environ["BENCHMARK_WORKER_PORTS"])
+        controls_to_connect = [(LOOPBACK, control) for control, _ in worker_ports]
+        peers = [(LOOPBACK, peer) for _, peer in worker_ports]
+    else:
+        peers = [(f"worker-{rank}", PEER_PORT) for rank in range(workers)]
+        controls_to_connect = [(host, WORKER_PORT) for host, _ in peers]
+    endpoint = (LOOPBACK, 0) if ready_file else ("0.0.0.0", COORDINATOR[1])
+    with socket.create_server(endpoint) as server:
+        if ready_file:
+            publish_ports(ready_file, server.getsockname()[1])
         while True:
             connection, _ = server.accept()
             with connection, ExitStack() as worker_stack:
@@ -66,8 +90,8 @@ def serve_coordinator(workers):
                 A, _ = recv_array(connection)
                 B, _ = recv_array(connection)
                 controls = [
-                    worker_stack.enter_context(connect((host, WORKER_PORT)))
-                    for host, _ in peers
+                    worker_stack.enter_context(connect(address))
+                    for address in controls_to_connect
                 ]
                 start = time.perf_counter()
                 result, details = distribute(algorithm, controls, peers, A, B)
@@ -78,10 +102,12 @@ def serve_coordinator(workers):
                 del A, B, result
 
 
-def multiply_in_docker(algorithm, A, B, _worker_cpus):
+def multiply_in_container(algorithm, A, B, _worker_cpus):
     from protocol import recv_array, send_array, send_msg
 
-    with connect(COORDINATOR) as connection:
+    port = os.environ.get("BENCHMARK_COORDINATOR_PORT")
+    endpoint = (LOOPBACK, int(port)) if port else COORDINATOR
+    with connect(endpoint) as connection:
         send_msg(connection, {"algorithm": algorithm})
         send_array(connection, A)
         send_array(connection, B)
@@ -103,14 +129,112 @@ def terminate(signum, _frame):
     raise SystemExit(128 + signum)
 
 
-def launch(results, workers, mode, algorithm):
-    if not pending_indices(results, mode, workers, execution="docker", algorithm=algorithm):
-        print(f"All Docker {mode} {algorithm} trials with {workers} workers are complete in {results}.")
+def wait_for_ports(path, process):
+    deadline = time.monotonic() + 120
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            raise RuntimeError(f"Container for {path.stem} exited during startup ({process.returncode}).")
+        if path.is_file():
+            return json.loads(path.read_text())
+        time.sleep(0.2)
+    raise RuntimeError(f"Container for {path.stem} did not publish its TCP ports.")
+
+
+def launch_singularity(results, workers, mode, algorithm, cpus):
+    checkout = Path(__file__).resolve().parents[1]
+    setup = checkout / "hpc_benchmarks" / ".singularity"
+    image = setup / "python.sif"
+    packages = setup / "packages"
+    if not image.is_file() or not (packages / "numpy").is_dir():
+        raise RuntimeError("Prepare .singularity/python.sif and .singularity/packages as described in README.md.")
+
+    print(f"SingularityCE image {image}, allocated CPUs {cpus}", flush=True)
+    with tempfile.TemporaryDirectory(prefix="csc4770-") as temporary:
+        session = Path(temporary)
+        container_options = [
+            "--containall", "--no-eval",
+            "--bind", f"{checkout / 'code'}:/project/code:ro",
+            "--bind", f"{checkout / 'hpc_benchmarks'}:/project/hpc_benchmarks:ro",
+            "--bind", f"{packages}:/packages:ro",
+            "--bind", f"{session}:/discovery",
+            "--pwd", "/project/hpc_benchmarks",
+        ]
+        environment = os.environ.copy()
+        settings = {
+            "PYTHONPATH": "/project/code:/packages",
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "OPENBLAS_NUM_THREADS": "1",
+            "OMP_NUM_THREADS": "1",
+            "MKL_NUM_THREADS": "1",
+            "BLIS_NUM_THREADS": "1",
+            "SUMMA2D_BLOCK": "256",
+            "SUMMA2D_LOOKAHEAD": "2",
+            "SLURM_JOB_ID": os.environ.get("SLURM_JOB_ID", ""),
+            "BENCHMARK_HOSTNAME": socket.gethostname(),
+            "BENCHMARK_CPU_IDS": ",".join(map(str, cpus)),
+        }
+        processes = []
+
+        def start(cpu, args, extra=(), **variables):
+            env = environment | {
+                f"SINGULARITYENV_{name}": str(value)
+                for name, value in (settings | variables | {"BENCHMARK_CPU": cpu}).items()
+            }
+            process = subprocess.Popen(
+                ["taskset", "-c", str(cpu), "singularity", "exec", *container_options, *extra,
+                 str(image), "python", "-u", "docker_runtime.py", *args],
+                env=env, start_new_session=True,
+            )
+            processes.append(process)
+            return process
+
+        try:
+            workers_ready = []
+            for rank, cpu in enumerate(cpus[2:]):
+                filename = f"worker-{rank}.json"
+                process = start(cpu, ["worker"], BENCHMARK_READY_FILE=f"/discovery/{filename}")
+                workers_ready.append((session / filename, process))
+            worker_ports = [wait_for_ports(path, process) for path, process in workers_ready]
+            coordinator = start(
+                cpus[1], ["coordinator", str(workers)],
+                BENCHMARK_READY_FILE="/discovery/coordinator.json",
+                BENCHMARK_WORKER_PORTS=json.dumps(worker_ports),
+            )
+            port, = wait_for_ports(session / "coordinator.json", coordinator)
+            driver = start(
+                cpus[0], ["input", "/results", str(workers), mode, algorithm, "--execution", "singularity"],
+                extra=("--bind", f"{results.resolve()}:/results"),
+                BENCHMARK_COORDINATOR_PORT=port,
+            )
+            if driver.wait():
+                raise RuntimeError(f"SingularityCE input container failed ({driver.returncode}).")
+        finally:
+            for process in processes:
+                if process.poll() is None:
+                    with suppress(ProcessLookupError):
+                        os.killpg(process.pid, signal.SIGTERM)
+            for process in processes:
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    with suppress(ProcessLookupError):
+                        os.killpg(process.pid, signal.SIGKILL)
+                    process.wait()
+
+
+def launch(results, workers, mode, algorithm, execution):
+    if not pending_indices(results, mode, workers, execution=execution, algorithm=algorithm):
+        print(f"All {execution} {mode} {algorithm} trials with {workers} workers are complete in {results}.")
         return
 
     cpus = sorted(os.sched_getaffinity(0))
     if len(cpus) != workers + 2:
         raise RuntimeError(f"Expected {workers + 2} allocated CPUs, found {len(cpus)}")
+    results.mkdir(parents=True, exist_ok=True)
+    signal.signal(signal.SIGTERM, terminate)
+    if execution == "singularity":
+        launch_singularity(results, workers, mode, algorithm, cpus)
+        return
 
     endpoint = os.environ.get("DOCKER_HOST") or docker(
         "context", "inspect", "--format", "{{.Endpoints.docker.Host}}", capture=True,
@@ -126,9 +250,7 @@ def launch(results, workers, mode, algorithm):
     image = docker("image", "inspect", "--format", "{{.Id}}", image, capture=True).stdout.strip()
     job_id = os.environ.get("SLURM_JOB_ID", "")
     network = f"csc4770-{job_id or 'local'}-{uuid.uuid4().hex[:8]}"
-    results.mkdir(parents=True, exist_ok=True)
     print(f"Docker image {image}, network {network}, allocated CPUs {cpus}", flush=True)
-    signal.signal(signal.SIGTERM, terminate)
     containers = []
 
     def start(role, cpu, memory, *arguments, detached=True, extra=()):
@@ -183,22 +305,24 @@ def main():
         command.add_argument("workers", type=int, choices=WORKER_COUNTS)
         command.add_argument("mode", choices=MODES)
         command.add_argument("algorithm", choices=ALGORITHMS)
+        command.add_argument("--execution", choices=("docker", "singularity"), default="docker")
     args = parser.parse_args()
     if args.role != "launch":
         cpu = int(os.environ["BENCHMARK_CPU"])
         if os.sched_getaffinity(0) != {cpu}:
-            raise RuntimeError(f"Docker did not pin the {args.role} container to CPU {cpu}")
+            raise RuntimeError(f"The {args.role} container is not pinned to CPU {cpu}")
     if args.role == "worker":
         serve_container_worker()
     elif args.role == "coordinator":
         serve_coordinator(args.workers)
     elif args.role == "launch":
-        launch(args.results, args.workers, args.mode, args.algorithm)
+        launch(args.results, args.workers, args.mode, args.algorithm, args.execution)
     else:
-        pending = pending_indices(args.results, args.mode, args.workers, execution="docker", algorithm=args.algorithm)
+        pending = pending_indices(args.results, args.mode, args.workers, execution=args.execution,
+                                  algorithm=args.algorithm)
         for index in pending:
-            run_case(args.results, args.workers, index, docker_multiply=multiply_in_docker,
-                     selected_algorithm=args.algorithm)
+            run_case(args.results, args.workers, index, container_multiply=multiply_in_container,
+                     selected_algorithm=args.algorithm, execution=args.execution)
 
 
 if __name__ == "__main__":

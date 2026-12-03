@@ -122,12 +122,12 @@ def verify_result(result, expected):
             raise RuntimeError(f"NumPy verification failed for output rows {start}:{min(start + 256, len(expected))}")
 
 
-def run_case(root, workers, index, no_baseline=False, docker_multiply=None, selected_algorithm=None):
+def run_case(root, workers, index, no_baseline=False, container_multiply=None, selected_algorithm=None,
+             execution="process"):
     path = case_path(root, workers, index, selected_algorithm)
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.with_suffix(".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        execution = "docker" if docker_multiply is not None else "process"
         existing = completed_case(root, workers, index, execution, selected_algorithm)
         if existing is not None and (selected_algorithm is not None or no_baseline or
                                      len(existing["timings"]) == len(ALGORITHMS)):
@@ -140,13 +140,13 @@ def run_case(root, workers, index, no_baseline=False, docker_multiply=None, sele
             os.environ[name] = "1"
         os.environ.update(SUMMA2D_BLOCK="256", SUMMA2D_LOOKAHEAD="2")
         cpus = sorted(os.sched_getaffinity(0))
-        if docker_multiply is None:
+        if container_multiply is None:
             if len(cpus) < workers + 1:
                 raise RuntimeError(f"Need {workers + 1} allocated CPUs, found {len(cpus)}")
             os.sched_setaffinity(0, {cpus[0]})
             from runtime import multiply
         else:
-            multiply = docker_multiply
+            multiply = container_multiply
         import numpy as np
 
         info = case_info(workers, index)
@@ -181,7 +181,7 @@ def run_case(root, workers, index, no_baseline=False, docker_multiply=None, sele
 
         timings.sort(key=lambda row: order.index(row["algorithm"]))
         cpu_ids = cpus[:workers + 1]
-        if execution == "docker":
+        if container_multiply is not None:
             cpu_ids = [int(cpu) for cpu in os.environ["BENCHMARK_CPU_IDS"].split(",")]
         data = {
             **info, "schema_version": 1, "execution": execution, "hostname": hostname, "numpy_version": np.__version__,
